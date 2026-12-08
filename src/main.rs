@@ -10,7 +10,7 @@ use ratatui::{
     crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
     layout::{Alignment, Constraint, Layout},
     style::{Color, Style},
-    widgets::{Block, Gauge, Paragraph},
+    widgets::{Bar, BarChart, BarGroup, Block, Gauge, Paragraph},
 };
 
 use ringbuf::{
@@ -24,6 +24,13 @@ const FRAME_TIME: Duration = Duration::from_micros(16_667); // 1/60 of a sec, 60
 
 // ui uses this much info to draw, fft prefers powers of 2
 const WINDOW_SIZE: usize = 2048;
+
+// bar chart constants
+const MIN_HZ: f32 = 40.0;
+const MAX_HZ: f32 = 16_000.0;
+const DB_FLOOR: f32 = -80.0;
+const BAR_WIDTH: u16 = 2;
+const BAR_GAP: u16 = 1;
 
 fn main() -> Result<()> {
     let host = cpal::default_host(); // Use default host settings
@@ -111,26 +118,6 @@ where
         }
     }
 }
-
-// I believe on windows input is already f32 but on other devices it may not be
-// For the bar chart info we'll need to run it through a FFT and the rust crate
-// for fft mentions using f32 data ideally
-/*
-fn print_data<T>(data: &[T])
-where
-    T: Sample,
-    f32: FromSample<T>,
-{
-    // Samples are interleaved by channel. Convert to f32 in -1.0..1.0.
-    let peak = data
-        .iter()
-        .map(|&s| f32::from_sample(s).abs())
-        .fold(0.0, f32::max);
-    let first: Vec<f32> = data.iter().take(8).map(|&s| f32::from_sample(s)).collect();
-
-    //println!("len={:5} peak={peak:.4} first={first:+.4?}", data.len());
-}
-*/
 
 // Trying to follow ELM as explained in ratatui docs
 
@@ -294,6 +281,8 @@ fn compute_spectrum(model: &mut Model) {
 // Pulls info from our model to display the visualizer and other info in the future.
 fn view(model: &Model, frame: &mut Frame) {
     let [header, level, body, footer] = Layout::vertical([
+        // add gauges_area if testing that again, with length(3*n)
+        // our actual terminal layout pieces
         Constraint::Length(3),
         Constraint::Length(3),
         Constraint::Min(0),
@@ -325,6 +314,28 @@ fn view(model: &Model, frame: &mut Frame) {
         level,
     );
 
+    // At 48khz, with a fft window of 2048, useful data sits in the first 400ish bins
+    // since human hearing is really limited to about 0-20k hz.
+    // with each bin standing for about a 45hz increment, bin 444 is our max
+    /*
+    let bins = [4, 20, 80, 300];
+    let gauge_areas = Layout::vertical([Constraint::Length(3); 4]).split(gauges_area);
+
+    for (&bin, &area) in bins.iter().zip(gauge_areas.iter()) {
+        let db = model.spectrum.get(bin).copied().unwrap_or(-120.0);
+        let ratio = ((db + 120.0) / 120.0).clamp(0.0, 1.0) as f64;
+
+        frame.render_widget(
+            Gauge::default()
+                .block(Block::bordered().title(format!(" Bin {bin} ")))
+                .gauge_style(Style::new().fg(Color::Green))
+                .ratio(ratio)
+                .label(format!("{db:.1} dB")),
+            area,
+        );
+    }
+        */
+
     let (loudest_bin, loudest_db) =
         model
             .spectrum
@@ -336,6 +347,29 @@ fn view(model: &Model, frame: &mut Frame) {
             });
     let loudest_hz = loudest_bin as f32 * model.sample_rate / WINDOW_SIZE as f32;
 
+    let inner_width = body.width.saturating_sub(2);
+    let bar_count = (inner_width / (BAR_WIDTH + BAR_GAP)) as usize;
+    let heights = spectrum_bars(&model.spectrum, model.sample_rate, bar_count);
+
+    let bars: Vec<Bar> = heights
+        .iter()
+        .map(|&h| Bar::default().value(h).text_value(String::new()))
+        .collect();
+
+    frame.render_widget(
+        BarChart::default()
+            .block(Block::bordered().title(format!(
+                " Visualizer  ({MIN_HZ:.0} Hz - {MAX_HZ:.0} Hz)  loudest: {loudest_hz:.0} Hz at {loudest_db:.1} dB "
+            )))
+            .data(BarGroup::default().bars(&bars))
+            .bar_width(BAR_WIDTH)
+            .bar_gap(BAR_GAP)
+            .bar_style(Style::new().fg(Color::Green))
+            .max(100),
+        body,
+    );
+
+    /*
     // Placeholder: the visualizer (bar chart / waveform) will be rendered here.
     frame.render_widget(
         Paragraph::new(format!(
@@ -348,9 +382,43 @@ fn view(model: &Model, frame: &mut Frame) {
         .block(Block::bordered().title(" Visualizer ")),
         body,
     );
+    */
 
     frame.render_widget(
         Paragraph::new("q / Esc: quit").style(Style::new().fg(Color::DarkGray)),
         footer,
     );
+}
+
+// take the entire spectrum and split into bars for the visualizer
+// each bar gets the max found in a bin in its range
+// ranges are not even, highe rfrequencies are condensed were as lower ones
+// get more pars per range
+fn spectrum_bars(spectrum: &[f32], sample_rate: f32, count: usize) -> Vec<u64> {
+    if count == 0 || spectrum.is_empty() {
+        return Vec::new();
+    }
+
+    let hz_per_bin = sample_rate / WINDOW_SIZE as f32;
+    let max_hz = MAX_HZ.min(sample_rate / 2.0); // can't go past Nyquist, above this point humans don't even hear it
+    let ratio = max_hz / MIN_HZ;
+
+    (0..count)
+        .map(|i| {
+            let lo_hz = MIN_HZ * ratio.powf(i as f32 / count as f32);
+            let hi_hz = MIN_HZ * ratio.powf((i + 1) as f32 / count as f32);
+
+            // At the low end a band can be narrower than one bin, so always take at least one.q
+            let lo = ((lo_hz / hz_per_bin) as usize).min(spectrum.len() - 1);
+            let hi = ((hi_hz / hz_per_bin).ceil() as usize).clamp(lo + 1, spectrum.len());
+
+            let db = spectrum[lo..hi]
+                .iter()
+                .copied()
+                .fold(f32::NEG_INFINITY, f32::max);
+
+            let norm = ((db - DB_FLOOR) / -DB_FLOOR).clamp(0.0, 1.0);
+            (norm * 100.0) as u64
+        })
+        .collect()
 }
