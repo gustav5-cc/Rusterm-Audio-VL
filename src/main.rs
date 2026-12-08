@@ -8,10 +8,18 @@ use ratatui::{
     crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
     layout::{Alignment, Constraint, Layout},
     style::{Color, Style},
-    widgets::{Block, Paragraph},
+    widgets::{Block, Gauge, Paragraph},
+};
+
+use ringbuf::{
+    HeapCons, HeapProd, HeapRb,
+    traits::{Consumer, Producer, Split},
 };
 
 const FRAME_TIME: Duration = Duration::from_millis(33);
+
+// ui uses this much info to draw, fft prefers powers of 2
+const WINDOW_SIZE: usize = 2048;
 
 fn main() -> Result<()> {
     let host = cpal::default_host(); // Use default host settings
@@ -31,15 +39,20 @@ fn main() -> Result<()> {
     let format = supported.sample_format();
     let config: cpal::StreamConfig = supported.into();
 
+    // Ring buffer of normalized mono f32 samples. Capacity is ~1 second of audio,
+    // single producer, single consumer ringbuff. Use to pass data from the audio callback to the ratatui thread for display.
+    let rb = HeapRb::<f32>::new(config.sample_rate.0 as usize); // we allocate once and share with all resources
+    let (producer, consumer) = rb.split();
+
     // Data format is based on device, I believe its f32 on windows
     let stream = match format {
-        SampleFormat::I8 => build_stream::<i8>(&device, &config)?,
-        SampleFormat::I16 => build_stream::<i16>(&device, &config)?,
-        SampleFormat::I32 => build_stream::<i32>(&device, &config)?,
-        SampleFormat::U8 => build_stream::<u8>(&device, &config)?,
-        SampleFormat::U16 => build_stream::<u16>(&device, &config)?,
-        SampleFormat::F32 => build_stream::<f32>(&device, &config)?,
-        SampleFormat::F64 => build_stream::<f64>(&device, &config)?,
+        SampleFormat::I8 => build_stream::<i8>(&device, &config, producer)?,
+        SampleFormat::I16 => build_stream::<i16>(&device, &config, producer)?,
+        SampleFormat::I32 => build_stream::<i32>(&device, &config, producer)?,
+        SampleFormat::U8 => build_stream::<u8>(&device, &config, producer)?,
+        SampleFormat::U16 => build_stream::<u16>(&device, &config, producer)?,
+        SampleFormat::F32 => build_stream::<f32>(&device, &config, producer)?,
+        SampleFormat::F64 => build_stream::<f64>(&device, &config, producer)?,
         other => bail!("unsupported sample format: {other}"),
     };
 
@@ -50,30 +63,54 @@ fn main() -> Result<()> {
     //Ok(()) // dropping the stream stops capture
 
     let mut terminal = ratatui::init(); // init ratatui terminal
-    let result = run(&mut terminal); // draw the UI and handle input events
+    let result = run(&mut terminal, consumer); // draw the UI and handle input events, pass consumer to app
     ratatui::restore(); // restore terminal to normal state, avoid terminal from getting stuck in raw mode
     result
 }
 
 // Build a stream for the given device and configuration, with the given sample type.
 // For now print the data but eventually send to a ringbuf that a ratatui thread can read from and display
-fn build_stream<T>(device: &cpal::Device, config: &cpal::StreamConfig) -> Result<cpal::Stream>
+fn build_stream<T>(
+    device: &cpal::Device,
+    config: &cpal::StreamConfig,
+    mut producer: HeapProd<f32>,
+) -> Result<cpal::Stream>
 where
     T: SizedSample,
     f32: FromSample<T>,
 {
+    let channels = config.channels as usize;
     let stream = device.build_input_stream(
         config,
-        |data: &[T], _: &cpal::InputCallbackInfo| print_data(data),
+        move |data: &[T], _: &cpal::InputCallbackInfo| write_samples(data, channels, &mut producer),
         |err| eprintln!("stream error: {err}"),
         None, // no timeout
     )?;
     Ok(stream)
 }
 
+// Take any input format and make it into f32
+// clamp it to -1 to 1. Average left and right channels to mono
+// then write to the buf
+fn write_samples<T>(data: &[T], channels: usize, producer: &mut HeapProd<f32>)
+where
+    T: Sample,
+    f32: FromSample<T>,
+{
+    for frame in data.chunks_exact(channels) {
+        let sum: f32 = frame.iter().map(|&s| f32::from_sample(s)).sum();
+        let mono = (sum / channels as f32).clamp(-1.0, 1.0);
+        if producer.try_push(mono).is_err() {
+            // Buffer full: the UI isn't keeping up. Drop the rest of this block.
+            break;
+        }
+    }
+}
+
 // I believe on windows input is already f32 but on other devices it may not be
 // For the bar chart info we'll need to run it through a FFT and the rust crate
 // for fft mentions using f32 data ideally
+/*
 fn print_data<T>(data: &[T])
 where
     T: Sample,
@@ -88,6 +125,7 @@ where
 
     //println!("len={:5} peak={peak:.4} first={first:+.4?}", data.len());
 }
+*/
 
 // Trying to follow ELM as explained in ratatui docs
 
@@ -95,20 +133,28 @@ where
 // Eventually it should contain the data pulled from the mic to display stuff
 struct Model {
     running: bool,
+    consumer: HeapCons<f32>, // use to read data from the buf, our single consumer
+    samples: Vec<f32>,       // where we keep our samples for visualization
 }
 
 // Used to track user input events. For now we only have a quit event.
 // Ideally we will later have
 // change event, pause, raise gain. lower gain
 enum Message {
+    Tick, // pull audio from buff every tick
     Quit,
 }
 
 // Update the model based on the message received.
-fn run(terminal: &mut DefaultTerminal) -> Result<()> {
-    let mut model = Model { running: true };
+fn run(terminal: &mut DefaultTerminal, consumer: HeapCons<f32>) -> Result<()> {
+    let mut model = Model {
+        running: true,
+        consumer,
+        samples: Vec::with_capacity(WINDOW_SIZE * 2),
+    };
 
     while model.running {
+        update(&mut model, Message::Tick);
         terminal.draw(|frame| view(&model, frame))?;
 
         if let Some(message) = handle_event()? {
@@ -142,14 +188,26 @@ fn handle_event() -> Result<Option<Message>> {
 // Based off the message received update app state
 fn update(model: &mut Model, msg: Message) {
     match msg {
+        Message::Tick => drain_audio(model), // every tick we pull samples from the buf to the vec
         Message::Quit => model.running = false,
+    }
+}
+
+// Move everything currently in the ring buffer into the sample window,
+// then trim it so only the newest WINDOW_SIZE samples remain.
+fn drain_audio(model: &mut Model) {
+    model.samples.extend(model.consumer.pop_iter());
+    if model.samples.len() > WINDOW_SIZE {
+        let excess = model.samples.len() - WINDOW_SIZE;
+        model.samples.drain(..excess);
     }
 }
 
 // Actual rendering of the UI. For now it just draws a header, footer, and placeholder for the visualizer.
 // Pulls info from our model to display the visualizer and other info in the future.
-fn view(_model: &Model, frame: &mut Frame) {
-    let [header, body, footer] = Layout::vertical([
+fn view(model: &Model, frame: &mut Frame) {
+    let [header, level, body, footer] = Layout::vertical([
+        Constraint::Length(3),
         Constraint::Length(3),
         Constraint::Min(0),
         Constraint::Length(1),
@@ -163,11 +221,31 @@ fn view(_model: &Model, frame: &mut Frame) {
         header,
     );
 
+    // Simple level meter so we can see data flowing through the ring buffer.
+    let peak = model.samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+    let rms = if model.samples.is_empty() {
+        0.0
+    } else {
+        (model.samples.iter().map(|s| s * s).sum::<f32>() / model.samples.len() as f32).sqrt()
+    };
+
+    frame.render_widget(
+        Gauge::default()
+            .block(Block::bordered().title(" Level "))
+            .gauge_style(Style::new().fg(Color::Green))
+            .ratio(peak as f64)
+            .label(format!("peak {peak:.3}  rms {rms:.3}")),
+        level,
+    );
+
     // Placeholder: the visualizer (bar chart / waveform) will be rendered here.
     frame.render_widget(
-        Paragraph::new("visualizer goes here")
-            .alignment(Alignment::Center)
-            .block(Block::bordered().title(" Visualizer ")),
+        Paragraph::new(format!(
+            "visualizer goes here\n{} samples buffered",
+            model.samples.len()
+        ))
+        .alignment(Alignment::Center)
+        .block(Block::bordered().title(" Visualizer ")),
         body,
     );
 
