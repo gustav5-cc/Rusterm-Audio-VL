@@ -1,4 +1,6 @@
-use std::time::Duration;
+use std::f32::consts::PI;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -16,7 +18,9 @@ use ringbuf::{
     traits::{Consumer, Producer, Split},
 };
 
-const FRAME_TIME: Duration = Duration::from_millis(33);
+use rustfft::{Fft, FftPlanner, num_complex::Complex}; // algorithm to split raw data into n bars
+
+const FRAME_TIME: Duration = Duration::from_micros(16_667); // 1/60 of a sec, 60 fps
 
 // ui uses this much info to draw, fft prefers powers of 2
 const WINDOW_SIZE: usize = 2048;
@@ -38,6 +42,7 @@ fn main() -> Result<()> {
 
     let format = supported.sample_format();
     let config: cpal::StreamConfig = supported.into();
+    let sample_rate = config.sample_rate.0 as f32;
 
     // Ring buffer of normalized mono f32 samples. Capacity is ~1 second of audio,
     // single producer, single consumer ringbuff. Use to pass data from the audio callback to the ratatui thread for display.
@@ -63,7 +68,7 @@ fn main() -> Result<()> {
     //Ok(()) // dropping the stream stops capture
 
     let mut terminal = ratatui::init(); // init ratatui terminal
-    let result = run(&mut terminal, consumer); // draw the UI and handle input events, pass consumer to app
+    let result = run(&mut terminal, consumer, sample_rate); // draw the UI and handle input events, pass consumer to app
     ratatui::restore(); // restore terminal to normal state, avoid terminal from getting stuck in raw mode
     result
 }
@@ -135,6 +140,40 @@ struct Model {
     running: bool,
     consumer: HeapCons<f32>, // use to read data from the buf, our single consumer
     samples: Vec<f32>,       // where we keep our samples for visualization
+    sample_rate: f32,        // device sample rate, I think its 48 khz on windows
+
+    // FFT, mostly allocated once and calculated once before reuse
+    fft: Arc<dyn Fft<f32>>,     // transform
+    window: Vec<f32>,           // Hann coeffs, used to flatten ends of a fft
+    window_scale: f32, // 2 / sum(window), normalizes magnitude to amplitude, makes results more readable
+    fft_buf: Vec<Complex<f32>>, // samples go in, result is the spectrum
+    scratch: Vec<Complex<f32>>, // extra memory fft needs to fo work
+
+    spectrum: Vec<f32>, // what is passed to the view, final results
+}
+
+fn new_model(consumer: HeapCons<f32>, sample_rate: f32) -> Model {
+    let fft = FftPlanner::<f32>::new().plan_fft_forward(WINDOW_SIZE);
+    let scratch_len = fft.get_inplace_scratch_len();
+
+    // Periodic Hann window: tapers both ends of the chunk to zero
+    let window: Vec<f32> = (0..WINDOW_SIZE)
+        .map(|n| 0.5 - 0.5 * (2.0 * PI * n as f32 / WINDOW_SIZE as f32).cos())
+        .collect();
+    let window_scale = 2.0 / window.iter().sum::<f32>();
+
+    Model {
+        running: true,
+        consumer,
+        samples: Vec::with_capacity(WINDOW_SIZE * 2),
+        sample_rate,
+        fft,
+        window,
+        window_scale,
+        fft_buf: vec![Complex::new(0.0, 0.0); WINDOW_SIZE],
+        scratch: vec![Complex::new(0.0, 0.0); scratch_len],
+        spectrum: vec![-120.0; WINDOW_SIZE / 2],
+    }
 }
 
 // Used to track user input events. For now we only have a quit event.
@@ -146,19 +185,30 @@ enum Message {
 }
 
 // Update the model based on the message received.
-fn run(terminal: &mut DefaultTerminal, consumer: HeapCons<f32>) -> Result<()> {
-    let mut model = Model {
-        running: true,
-        consumer,
-        samples: Vec::with_capacity(WINDOW_SIZE * 2),
-    };
+fn run(terminal: &mut DefaultTerminal, consumer: HeapCons<f32>, sample_rate: f32) -> Result<()> {
+    let mut model = new_model(consumer, sample_rate);
+    let mut next_frame = Instant::now();
 
     while model.running {
         update(&mut model, Message::Tick);
         terminal.draw(|frame| view(&model, frame))?;
 
-        if let Some(message) = handle_event()? {
-            update(&mut model, message);
+        next_frame += FRAME_TIME;
+        let now = Instant::now();
+        if next_frame < now {
+            next_frame = now; // if draw fall behind skip to current 
+        }
+
+        while model.running {
+            let Some(remaining) = next_frame.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if !event::poll(remaining)? {
+                break; // deadline reached, no more input
+            }
+            if let Some(msg) = handle_event(event::read()?) {
+                update(&mut model, msg);
+            }
         }
     }
     Ok(())
@@ -166,29 +216,33 @@ fn run(terminal: &mut DefaultTerminal, consumer: HeapCons<f32>) -> Result<()> {
 
 // Translate terminal input into a Message. Waits at most one frame, so the
 // loop keeps redrawing even with no input.
-fn handle_event() -> Result<Option<Message>> {
-    if !event::poll(FRAME_TIME)? {
-        return Ok(None);
+fn handle_event(event: Event) -> Option<Message> {
+    let Event::Key(key) = event else {
+        return None;
+    };
+
+    if key.kind != KeyEventKind::Press {
+        // react to key press
+        return None;
     }
-    if let Event::Key(key) = event::read()? {
-        if key.kind != KeyEventKind::Press {
-            // react to key press
-            return Ok(None);
-        }
-        let ctrl_c =
-            key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c');
-        if ctrl_c || matches!(key.code, KeyCode::Char('q') | KeyCode::Esc) {
-            // if ctrl+c or q or esc pressed, send quit message
-            return Ok(Some(Message::Quit));
-        }
+
+    let ctrl_c = key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c');
+    if ctrl_c || matches!(key.code, KeyCode::Char('q') | KeyCode::Esc) {
+        // if ctrl+c or q or esc pressed, send quit message
+        Some(Message::Quit)
+    } else {
+        None
     }
-    Ok(None)
 }
 
 // Based off the message received update app state
 fn update(model: &mut Model, msg: Message) {
     match msg {
-        Message::Tick => drain_audio(model), // every tick we pull samples from the buf to the vec
+        Message::Tick => {
+            // Every tick we do these actions
+            drain_audio(model); // pull raw data in ringbuf into model
+            compute_spectrum(model) // window -> Hann -> fft -> results in decibel information for blocks
+        }
         Message::Quit => model.running = false,
     }
 }
@@ -200,6 +254,39 @@ fn drain_audio(model: &mut Model) {
     if model.samples.len() > WINDOW_SIZE {
         let excess = model.samples.len() - WINDOW_SIZE;
         model.samples.drain(..excess);
+    }
+}
+
+// Run the FFT on the current window and store magnitudes (dB) in model.spectrum.
+fn compute_spectrum(model: &mut Model) {
+    if model.samples.len() < WINDOW_SIZE {
+        return; // FFT requires enough samples for the entire window, return and wait for it to fill
+    }
+
+    // Apply the Hann window while copying into the complex buffer
+    for ((dst, &s), &w) in model
+        .fft_buf
+        .iter_mut()
+        .zip(&model.samples)
+        .zip(&model.window)
+    {
+        *dst = Complex::new(s * w, 0.0);
+    }
+
+    // FFT in place
+    model
+        .fft
+        .process_with_scratch(&mut model.fft_buf, &mut model.scratch);
+
+    // First half is the non mirrored section, convert to dB measurements
+    let scale = model.window_scale;
+    for (out, c) in model
+        .spectrum
+        .iter_mut()
+        .zip(&model.fft_buf[..WINDOW_SIZE / 2])
+    {
+        let mag = c.norm() * scale;
+        *out = 20.0 * (mag + 1e-10).log10();
     }
 }
 
@@ -238,11 +325,24 @@ fn view(model: &Model, frame: &mut Frame) {
         level,
     );
 
+    let (loudest_bin, loudest_db) =
+        model
+            .spectrum
+            .iter()
+            .enumerate()
+            .skip(1)
+            .fold((0, f32::NEG_INFINITY), |best, (i, &db)| {
+                if db > best.1 { (i, db) } else { best }
+            });
+    let loudest_hz = loudest_bin as f32 * model.sample_rate / WINDOW_SIZE as f32;
+
     // Placeholder: the visualizer (bar chart / waveform) will be rendered here.
     frame.render_widget(
         Paragraph::new(format!(
-            "visualizer goes here\n{} samples buffered",
-            model.samples.len()
+            "visualizer goes here\n{} samples buffered\nloudest: {:.0} Hz at {:.1} db",
+            model.samples.len(),
+            loudest_hz,
+            loudest_db,
         ))
         .alignment(Alignment::Center)
         .block(Block::bordered().title(" Visualizer ")),
