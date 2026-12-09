@@ -1,3 +1,32 @@
+//! # rusterm
+//!
+//! A terminal audio spectrum visualizer.
+//!
+//! `rusterm` captures audio from the default input device (microphone) with
+//! [`cpal`], passes the samples from the audio thread to the UI thread through a
+//! lock-free single-producer / single-consumer ring buffer ([`ringbuf`]), runs an
+//! FFT on the newest [`WINDOW_SIZE`] samples ([`rustfft`]), and draws a
+//! log-spaced bar chart of the spectrum with [`ratatui`] at about 60 fps.
+//!
+//! ## Data flow
+//!
+//! ```text
+//! mic ──cpal callback──► write_samples ──► HeapRb<f32> ──► drain_audio
+//!                         (to mono f32)     (~1 s)            │
+//!                                                             ▼
+//!                  view ◄── spectrum_bars ◄── compute_spectrum (Hann + FFT + dB)
+//! ```
+//!
+//! The UI loosely follows The Elm Architecture (TEA) as described in the ratatui
+//! docs: a [`Model`] holds all state, [`Message`]s describe what happened,
+//! [`update`] changes the model, and [`view`] draws it.
+//!
+//! ## Controls
+//!
+//! | Key                  | Action |
+//! |----------------------|--------|
+//! | `q`, `Esc`, `Ctrl+C` | Quit   |
+
 use std::f32::consts::PI;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -18,20 +47,57 @@ use ringbuf::{
     traits::{Consumer, Producer, Split},
 };
 
-use rustfft::{Fft, FftPlanner, num_complex::Complex}; // algorithm to split raw data into n bars
+use rustfft::{Fft, FftPlanner, num_complex::Complex}; // algorithm to split raw 48khz data into 1024 samples, samples then go into bars
 
-const FRAME_TIME: Duration = Duration::from_micros(16_667); // 1/60 of a sec, 60 fps
+/// Target time between redraws, ~60fps
+const FRAME_TIME: Duration = Duration::from_micros(16_667);
 
-// ui uses this much info to draw, fft prefers powers of 2
+/// Number of samples fed to each FFT.
+///
+/// Powers of two are fastest for the FFT. At 48 kHz, 2048 samples is about
+/// 43 ms of audio and gives a frequency resolution of
+/// `48_000 / 2048 ≈ 23.4 Hz` per bin.
 const WINDOW_SIZE: usize = 2048;
 
-// bar chart constants
+/// Lowest frequency (Hz) shown by the bar chart.
 const MIN_HZ: f32 = 40.0;
+/// Highest frequency (Hz) shown by the bar chart. Clamped to Nyquist
+/// (`sample_rate / 2`) at runtime.
 const MAX_HZ: f32 = 16_000.0;
+/// Level (dBFS) that maps to an empty bar. Anything quieter is drawn as zero.
 const DB_FLOOR: f32 = -80.0;
+/// Width of each bar in terminal columns.
 const BAR_WIDTH: u16 = 2;
+/// Gap between bars in terminal columns.
 const BAR_GAP: u16 = 1;
 
+/// Entry point: opens the default microphone, starts capture, and runs the TUI.
+///
+/// Steps:
+/// 1. Pick the default `cpal` host and its default input device.
+/// 2. Read the device's default input config (sample rate, channels, sample format)
+///    and print it.
+/// 3. Create a ring buffer holding about one second of mono `f32` samples and split
+///    it into a producer (audio thread) and a consumer (UI thread).
+/// 4. Build an input stream for the device's native sample format with
+///    [`build_stream`] and start it.
+/// 5. Put the terminal into raw / alternate-screen mode, run the UI loop ([`run`]),
+///    and always restore the terminal afterwards, even if the loop failed.
+///
+/// Capture stops when `stream` is dropped at the end of this function.
+///
+/// # Errors
+///
+/// Returns an error if:
+/// - no default input device is available (`"no input device available"`);
+/// - the device's default input config can't be queried
+///   ([`cpal::DefaultStreamConfigError`]);
+/// - the device name can't be read ([`cpal::DeviceNameError`]);
+/// - the device uses a sample format this program doesn't handle
+///   (`"unsupported sample format: ..."`);
+/// - the input stream can't be built ([`cpal::BuildStreamError`]) or started
+///   ([`cpal::PlayStreamError`]);
+/// - drawing to or reading from the terminal fails in [`run`] ([`std::io::Error`]).
 fn main() -> Result<()> {
     let host = cpal::default_host(); // Use default host settings
     let device = host
@@ -70,18 +136,53 @@ fn main() -> Result<()> {
 
     stream.play()?;
 
-    //println!("Listening... press Enter to quit.");
-    //std::io::stdin().read_line(&mut String::new())?;
-    //Ok(()) // dropping the stream stops capture
-
     let mut terminal = ratatui::init(); // init ratatui terminal
     let result = run(&mut terminal, consumer, sample_rate); // draw the UI and handle input events, pass consumer to app
     ratatui::restore(); // restore terminal to normal state, avoid terminal from getting stuck in raw mode
     result
 }
 
-// Build a stream for the given device and configuration, with the given sample type.
-// For now print the data but eventually send to a ringbuf that a ratatui thread can read from and display
+/// Builds an input stream that converts captured audio to mono `f32` and pushes
+/// it into the ring buffer.
+///
+/// The stream is created paused on some backends; call
+/// [`StreamTrait::play`](cpal::traits::StreamTrait::play) on the result to start
+/// capture. The data callback runs on the audio thread and hands each block to
+/// [`write_samples`]. Stream errors (for example, the device being unplugged) are
+/// printed to stderr and do not stop the program.
+///
+/// # Type parameters
+///
+/// - `T`: the device's native sample type (`i8`, `i16`, `i32`, `u8`, `u16`,
+///   `f32` or `f64`). It must be convertible to `f32` through
+///   [`FromSample`].
+///
+/// # Arguments
+///
+/// - `device`: the input device to capture from.
+/// - `config`: the stream configuration (sample rate, channel count, buffer size).
+///   `config.channels` is used to downmix interleaved frames to mono.
+/// - `producer`: the write end of the ring buffer. It is moved into the audio
+///   callback, which becomes its only owner.
+///
+/// # Returns
+///
+/// The [`cpal::Stream`] handle. Capture continues for as long as this handle is
+/// alive; dropping it stops the stream.
+///
+/// # Errors
+///
+/// Returns [`cpal::BuildStreamError`] (wrapped in [`anyhow::Error`]) if the
+/// device rejects the configuration or the sample type, or is no longer available.
+///
+/// # Examples
+///
+/// ```ignore
+/// let rb = HeapRb::<f32>::new(48_000);
+/// let (producer, consumer) = rb.split();
+/// let stream = build_stream::<f32>(&device, &config, producer)?;
+/// stream.play()?;
+/// ```
 fn build_stream<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
@@ -101,9 +202,47 @@ where
     Ok(stream)
 }
 
-// Take any input format and make it into f32
-// clamp it to -1 to 1. Average left and right channels to mono
-// then write to the buf
+/// Converts one block of interleaved samples to mono `f32` and pushes it into
+/// the ring buffer.
+///
+/// Each frame (one sample per channel) is converted to `f32` in `-1.0..=1.0`,
+/// the channels are averaged into a single mono sample, and the result is clamped
+/// to `-1.0..=1.0`. Runs on the real-time audio thread, so it never blocks or
+/// allocates.
+///
+/// If the ring buffer fills up (the UI thread isn't draining it fast enough), the
+/// rest of the block is dropped rather than waiting. Any trailing partial frame
+/// (when `data.len()` isn't a multiple of `channels`) is ignored.
+///
+/// # Type parameters
+///
+/// - `T`: the device's native sample type; must be convertible to `f32`.
+///
+/// # Arguments
+///
+/// - `data`: interleaved samples from the device, e.g. `[L, R, L, R, ...]` for stereo.
+/// - `channels`: number of channels per frame.
+/// - `producer`: write end of the ring buffer.
+///
+/// # Panics
+///
+/// Panics if `channels` is `0`, because
+/// [`chunks_exact`](slice::chunks_exact) panics on a chunk size of zero.
+///
+/// # Examples
+///
+/// ```ignore
+/// let rb = HeapRb::<f32>::new(16);
+/// let (mut prod, mut cons) = rb.split();
+///
+/// // Two stereo frames of i16 samples: (max, 0) and (min, min).
+/// write_samples(&[i16::MAX, 0, i16::MIN, i16::MIN], 2, &mut prod);
+///
+/// let out: Vec<f32> = cons.pop_iter().collect();
+/// assert_eq!(out.len(), 2);
+/// assert!((out[0] - 0.5).abs() < 1e-3); // (1.0 + 0.0) / 2
+/// assert_eq!(out[1], -1.0);             // (-1.0 + -1.0) / 2
+/// ```
 fn write_samples<T>(data: &[T], channels: usize, producer: &mut HeapProd<f32>)
 where
     T: Sample,
@@ -121,24 +260,67 @@ where
 
 // Trying to follow ELM as explained in ratatui docs
 
-// Our application state and data.
-// Eventually it should contain the data pulled from the mic to display stuff
+/// Application state, following The Elm Architecture (TEA) as described in the
+/// ratatui docs.
+///
+/// Holds the read end of the ring buffer, the rolling window of recent samples,
+/// and all FFT resources. Everything the FFT needs is allocated once in
+/// [`new_model`] and reused every frame, so the UI loop doesn't allocate in
+/// steady state.
 struct Model {
+    /// `false` once a [`Message::Quit`] has been handled; ends the [`run`] loop.
     running: bool,
+    /// Read end of the ring buffer (the single consumer).
     consumer: HeapCons<f32>, // use to read data from the buf, our single consumer
-    samples: Vec<f32>,       // where we keep our samples for visualization
-    sample_rate: f32,        // device sample rate, I think its 48 khz on windows
+    /// The newest samples, at most [`WINDOW_SIZE`] once trimmed by [`drain_audio`].
+    samples: Vec<f32>, // where we keep our samples for visualization
+    /// Device sample rate in Hz (commonly 48 000 on Windows).
+    sample_rate: f32, // device sample rate, I think its 48 khz on windows
 
-    // FFT, mostly allocated once and calculated once before reuse
-    fft: Arc<dyn Fft<f32>>,     // transform
-    window: Vec<f32>,           // Hann coeffs, used to flatten ends of a fft
+    /// Planned forward FFT of length [`WINDOW_SIZE`].
+    fft: Arc<dyn Fft<f32>>, // transform
+    /// Periodic Hann window coefficients; taper both ends of a chunk to zero to
+    /// reduce spectral leakage.
+    window: Vec<f32>, // Hann coeffs, used to flatten ends of a fft
+    /// `2 / sum(window)`. Turns raw FFT magnitudes into amplitudes, so a
+    /// full-scale sine reads about 0 dBFS.
     window_scale: f32, // 2 / sum(window), normalizes magnitude to amplitude, makes results more readable
+    /// FFT input/output buffer: windowed samples go in, the complex spectrum comes out.
     fft_buf: Vec<Complex<f32>>, // samples go in, result is the spectrum
+    /// Scratch memory the FFT needs to do its work in place.
     scratch: Vec<Complex<f32>>, // extra memory fft needs to fo work
 
+    /// Magnitude in dBFS for each bin from 0 to Nyquist (`WINDOW_SIZE / 2` bins).
+    /// This is what [`view`] draws.
     spectrum: Vec<f32>, // what is passed to the view, final results
 }
 
+/// Creates the initial [`Model`] and prepares the FFT resources.
+///
+/// Plans a forward FFT of length [`WINDOW_SIZE`], computes the periodic Hann
+/// window and its amplitude normalization factor, and allocates the FFT, scratch,
+/// sample and spectrum buffers. The spectrum starts at -120 dB (silence) until
+/// enough samples have arrived for the first FFT.
+///
+/// # Arguments
+///
+/// - `consumer`: read end of the ring buffer that the audio callback writes to.
+/// - `sample_rate`: device sample rate in Hz, used to map FFT bins to frequencies.
+///
+/// # Returns
+///
+/// A `Model` with `running == true`, ready for [`run`].
+///
+/// # Examples
+///
+/// ```ignore
+/// let (_producer, consumer) = HeapRb::<f32>::new(48_000).split();
+/// let model = new_model(consumer, 48_000.0);
+/// assert!(model.running);
+/// assert_eq!(model.spectrum.len(), WINDOW_SIZE / 2);
+/// // Sum of a periodic Hann window of length N is N / 2.
+/// assert!((model.window_scale - 2.0 / (WINDOW_SIZE as f32 / 2.0)).abs() < 1e-6);
+/// ```
 fn new_model(consumer: HeapCons<f32>, sample_rate: f32) -> Model {
     let fft = FftPlanner::<f32>::new().plan_fft_forward(WINDOW_SIZE);
     let scratch_len = fft.get_inplace_scratch_len();
@@ -163,15 +345,41 @@ fn new_model(consumer: HeapCons<f32>, sample_rate: f32) -> Model {
     }
 }
 
-// Used to track user input events. For now we only have a quit event.
-// Ideally we will later have
-// change event, pause, raise gain. lower gain
+/// Events that can change the [`Model`], handled by [`update`].
+///
+/// Ideal expansion avenues: pause, raise gain, lower gain.
 enum Message {
-    Tick, // pull audio from buff every tick
+    /// A new frame is due: pull audio from the ring buffer and recompute the spectrum.
+    Tick,
+    /// The user asked to quit.
     Quit,
 }
 
-// Update the model based on the message received.
+/// Runs the main UI loop until the user quits.
+///
+/// Each iteration:
+/// 1. Sends [`Message::Tick`] to [`update`] to pull new audio and recompute the
+///    spectrum.
+/// 2. Redraws the screen with [`view`].
+/// 3. Waits for keyboard input until the next frame deadline ([`FRAME_TIME`]
+///    after the previous one), handling every key event that arrives in the
+///    meantime. If drawing fell behind, the deadline jumps to "now" instead of
+///    trying to catch up with a burst of frames.
+///
+/// # Arguments
+///
+/// - `terminal`: a ratatui terminal already initialized with [`ratatui::init`].
+/// - `consumer`: read end of the audio ring buffer.
+/// - `sample_rate`: device sample rate in Hz.
+///
+/// # Returns
+///
+/// `Ok(())` when the loop ends because of a [`Message::Quit`].
+///
+/// # Errors
+///
+/// Returns [`std::io::Error`] (wrapped in [`anyhow::Error`]) if drawing to the
+/// terminal fails, or if polling or reading terminal events fails.
 fn run(terminal: &mut DefaultTerminal, consumer: HeapCons<f32>, sample_rate: f32) -> Result<()> {
     let mut model = new_model(consumer, sample_rate);
     let mut next_frame = Instant::now();
@@ -201,8 +409,36 @@ fn run(terminal: &mut DefaultTerminal, consumer: HeapCons<f32>, sample_rate: f32
     Ok(())
 }
 
-// Translate terminal input into a Message. Waits at most one frame, so the
-// loop keeps redrawing even with no input.
+/// Translates a terminal event into a [`Message`].
+///
+/// Only key *presses* are considered; key releases and repeats (reported on
+/// some platforms such as Windows), mouse, resize and other events are ignored.
+/// This function doesn't wait: [`run`] polls for events and calls it once per
+/// event.
+///
+/// # Arguments
+///
+/// - `event`: an event returned by [`crossterm::event::read`](event::read).
+///
+/// # Returns
+///
+/// - `Some(Message::Quit)` for `q`, `Esc` or `Ctrl+C`.
+/// - `None` for anything else.
+///
+/// # Examples
+///
+/// ```ignore
+/// use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+///
+/// let q = Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+/// assert!(matches!(handle_event(q), Some(Message::Quit)));
+///
+/// let ctrl_c = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+/// assert!(matches!(handle_event(ctrl_c), Some(Message::Quit)));
+///
+/// let x = Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+/// assert!(handle_event(x).is_none());
+/// ```
 fn handle_event(event: Event) -> Option<Message> {
     let Event::Key(key) = event else {
         return None;
@@ -222,7 +458,25 @@ fn handle_event(event: Event) -> Option<Message> {
     }
 }
 
-// Based off the message received update app state
+/// Updates the model in response to a [`Message`].
+///
+/// - [`Message::Tick`]: pulls new audio from the ring buffer ([`drain_audio`]),
+///   then recomputes the spectrum ([`compute_spectrum`]).
+/// - [`Message::Quit`]: sets `model.running` to `false`, which ends [`run`].
+///
+/// # Arguments
+///
+/// - `model`: the application state to change.
+/// - `msg`: what happened.
+///
+/// # Examples
+///
+/// ```ignore
+/// let (_p, c) = HeapRb::<f32>::new(1024).split();
+/// let mut model = new_model(c, 48_000.0);
+/// update(&mut model, Message::Quit);
+/// assert!(!model.running);
+/// ```
 fn update(model: &mut Model, msg: Message) {
     match msg {
         Message::Tick => {
@@ -234,8 +488,28 @@ fn update(model: &mut Model, msg: Message) {
     }
 }
 
-// Move everything currently in the ring buffer into the sample window,
-// then trim it so only the newest WINDOW_SIZE samples remain.
+/// Moves everything currently in the ring buffer into `model.samples`, then
+/// trims it so only the newest [`WINDOW_SIZE`] samples remain.
+///
+/// Older samples are discarded from the front, so `model.samples` always holds
+/// the most recent audio in chronological order. Until enough audio has
+/// arrived, it may hold fewer than `WINDOW_SIZE` samples.
+///
+/// # Arguments
+///
+/// - `model`: the application state; its `consumer` is drained and its
+///   `samples` are extended and trimmed.
+///
+/// # Examples
+///
+/// ```ignore
+/// let (mut p, c) = HeapRb::<f32>::new(WINDOW_SIZE * 2).split();
+/// let mut model = new_model(c, 48_000.0);
+///
+/// p.push_slice(&vec![0.5; WINDOW_SIZE + 100]);
+/// drain_audio(&mut model);
+/// assert_eq!(model.samples.len(), WINDOW_SIZE); // oldest 100 dropped
+/// ```
 fn drain_audio(model: &mut Model) {
     model.samples.extend(model.consumer.pop_iter());
     if model.samples.len() > WINDOW_SIZE {
@@ -244,7 +518,47 @@ fn drain_audio(model: &mut Model) {
     }
 }
 
-// Run the FFT on the current window and store magnitudes (dB) in model.spectrum.
+/// Runs the FFT on the current sample window and stores the magnitude of each
+/// bin, in dBFS, in `model.spectrum`.
+///
+/// Steps:
+/// 1. Multiply each sample by the Hann window and copy it into `fft_buf` as a
+///    complex number with zero imaginary part.
+/// 2. Run the forward FFT in place.
+/// 3. For the first `WINDOW_SIZE / 2` bins (the second half mirrors the first
+///    for real input), compute `20 * log10(|X| * window_scale)`. A tiny offset
+///    (`1e-10`) avoids `log10(0)`, so silence reads about -200 dB instead of
+///    negative infinity.
+///
+/// Bin `k` covers frequency `k * sample_rate / WINDOW_SIZE` Hz.
+///
+/// If fewer than [`WINDOW_SIZE`] samples have arrived, this returns without
+/// changing `model.spectrum`.
+///
+/// # Arguments
+///
+/// - `model`: the application state; reads `samples`, `window` and
+///   `window_scale`, and writes `fft_buf`, `scratch` and `spectrum`.
+///
+/// # Panics
+///
+/// Panics inside `rustfft` if `fft_buf` isn't [`WINDOW_SIZE`] long or `scratch`
+/// is shorter than the FFT's required scratch length. [`new_model`] sets both
+/// correctly, so this can only happen if those buffers are resized elsewhere.
+///
+/// # Examples
+///
+/// ```ignore
+/// let (_p, c) = HeapRb::<f32>::new(1).split();
+/// let mut model = new_model(c, 48_000.0);
+///
+/// // Full-scale sine exactly on bin 64 (64 * 48_000 / 2048 = 1500 Hz).
+/// model.samples = (0..WINDOW_SIZE)
+///     .map(|n| (2.0 * PI * 64.0 * n as f32 / WINDOW_SIZE as f32).sin())
+///     .collect();
+/// compute_spectrum(&mut model);
+/// assert!(model.spectrum[64].abs() < 0.1); // about 0 dBFS
+/// ```
 fn compute_spectrum(model: &mut Model) {
     if model.samples.len() < WINDOW_SIZE {
         return; // FFT requires enough samples for the entire window, return and wait for it to fill
@@ -277,7 +591,26 @@ fn compute_spectrum(model: &mut Model) {
     }
 }
 
-// Actual rendering of the UI. For now it just draws a header, footer, and placeholder for the visualizer.
+/// Draws one frame of the UI from the current model.
+///
+/// Layout, top to bottom:
+/// - **Header** (3 rows): the title `rusterm`.
+/// - **Level** (3 rows): a gauge showing the peak absolute sample value in the
+///   current window, labeled with peak and RMS. Useful for checking that audio
+///   is flowing through the ring buffer.
+/// - **Body** (remaining rows): a bar chart of the spectrum from [`MIN_HZ`] to
+///   [`MAX_HZ`], with as many bars as fit in the width. The title shows the
+///   loudest bin's frequency and level (bin 0, the DC offset, is skipped).
+/// - **Footer** (1 row): key help.
+///
+/// Rendering only reads from `model`; all computation that changes state happens
+/// in [`update`].
+///
+/// # Arguments
+///
+/// - `model`: the application state to draw.
+/// - `frame`: the ratatui frame to render into, provided by
+///   [`Terminal::draw`](ratatui::Terminal::draw).// Actual rendering of the UI. For now it just draws a header, footer, and placeholder for the visualizer.
 // Pulls info from our model to display the visualizer and other info in the future.
 fn view(model: &Model, frame: &mut Frame) {
     let [header, level, body, footer] = Layout::vertical([
@@ -314,28 +647,6 @@ fn view(model: &Model, frame: &mut Frame) {
         level,
     );
 
-    // At 48khz, with a fft window of 2048, useful data sits in the first 400ish bins
-    // since human hearing is really limited to about 0-20k hz.
-    // with each bin standing for about a 45hz increment, bin 444 is our max
-    /*
-    let bins = [4, 20, 80, 300];
-    let gauge_areas = Layout::vertical([Constraint::Length(3); 4]).split(gauges_area);
-
-    for (&bin, &area) in bins.iter().zip(gauge_areas.iter()) {
-        let db = model.spectrum.get(bin).copied().unwrap_or(-120.0);
-        let ratio = ((db + 120.0) / 120.0).clamp(0.0, 1.0) as f64;
-
-        frame.render_widget(
-            Gauge::default()
-                .block(Block::bordered().title(format!(" Bin {bin} ")))
-                .gauge_style(Style::new().fg(Color::Green))
-                .ratio(ratio)
-                .label(format!("{db:.1} dB")),
-            area,
-        );
-    }
-        */
-
     let (loudest_bin, loudest_db) =
         model
             .spectrum
@@ -369,31 +680,54 @@ fn view(model: &Model, frame: &mut Frame) {
         body,
     );
 
-    /*
-    // Placeholder: the visualizer (bar chart / waveform) will be rendered here.
-    frame.render_widget(
-        Paragraph::new(format!(
-            "visualizer goes here\n{} samples buffered\nloudest: {:.0} Hz at {:.1} db",
-            model.samples.len(),
-            loudest_hz,
-            loudest_db,
-        ))
-        .alignment(Alignment::Center)
-        .block(Block::bordered().title(" Visualizer ")),
-        body,
-    );
-    */
-
     frame.render_widget(
         Paragraph::new("q / Esc: quit").style(Style::new().fg(Color::DarkGray)),
         footer,
     );
 }
 
-// take the entire spectrum and split into bars for the visualizer
-// each bar gets the max found in a bin in its range
-// ranges are not even, highe rfrequencies are condensed were as lower ones
-// get more pars per range
+/// Groups the FFT spectrum into `count` log-spaced bars and scales each to `0..=100`.
+///
+/// The range [`MIN_HZ`] to `min(MAX_HZ, sample_rate / 2)` is split into `count`
+/// bands whose edges are evenly spaced on a logarithmic scale, so each bar covers
+/// the same musical interval. Low frequencies get more bars and each covers few
+/// bins; high frequencies are condensed into fewer bars covering many bins. Each
+/// band always includes at least one bin, even when it's narrower than a bin at
+/// the low end.
+///
+/// Each bar takes the **maximum** dB value in its band, then maps
+/// [`DB_FLOOR`]`..=0` dBFS linearly onto `0..=100` (values outside are clamped).
+///
+/// # Arguments
+///
+/// - `spectrum`: magnitudes in dBFS for bins `0..WINDOW_SIZE / 2`, as produced by
+///   [`compute_spectrum`]. Bin `k` is at `k * sample_rate / WINDOW_SIZE` Hz.
+/// - `sample_rate`: device sample rate in Hz.
+/// - `count`: number of bars to produce, usually as many as fit in the terminal width.
+///
+/// # Returns
+///
+/// A vector of `count` bar heights in `0..=100`, ordered from lowest to highest
+/// frequency. Returns an empty vector if `count` is `0` or `spectrum` is empty.
+///
+/// # Examples
+///
+/// ```ignore
+/// // Silence at the floor -> all bars empty.
+/// let quiet = vec![DB_FLOOR; WINDOW_SIZE / 2];
+/// assert_eq!(spectrum_bars(&quiet, 48_000.0, 4), vec![0, 0, 0, 0]);
+///
+/// // Everything at 0 dBFS -> all bars full.
+/// let loud = vec![0.0; WINDOW_SIZE / 2];
+/// assert_eq!(spectrum_bars(&loud, 48_000.0, 4), vec![100, 100, 100, 100]);
+///
+/// // Halfway between the floor and 0 dBFS -> half height.
+/// let mid = vec![DB_FLOOR / 2.0; WINDOW_SIZE / 2];
+/// assert_eq!(spectrum_bars(&mid, 48_000.0, 3), vec![50, 50, 50]);
+///
+/// // No room for bars.
+/// assert!(spectrum_bars(&loud, 48_000.0, 0).is_empty());
+/// ```
 fn spectrum_bars(spectrum: &[f32], sample_rate: f32, count: usize) -> Vec<u64> {
     if count == 0 || spectrum.is_empty() {
         return Vec::new();
