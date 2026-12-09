@@ -115,9 +115,17 @@ get even close to started. As well as resources for understanding auio formats a
 
 [Visualise the frequencies of a signal in real time](https://juce.com/tutorials/tutorial_spectrum_analyser/)
 
+[Ringbuff docs](https://docs.rs/ringbuf/latest/ringbuf/)
+
+[Rustfft docs](https://docs.rs/rustfft/latest/rustfft/)
+
+[Audio in time domain to frequency domain](https://muneebsa.medium.com/deep-learning-101-lesson-23-the-basics-of-audio-signal-processing-with-fft-ffef65689c1d)
+
 AI Acknowledgement
+
 AI google search as usual is incredibly handy in quick answers to syntax related questions. Web chat ai was continuously used to suggest improvements, elaborate on my understanding of the application, design patterns, and data transformations, rust doc creation, and tons of help with iterators, maps,
-folds and the like (I see why they're so instrumental now, the amount of loops you save yourself from writing by using a map and iter are insane)
+folds and the like (I see why they're so instrumental now, the amount of loops you save yourself from writing by using a map and iter are insane). 
+Learning how different crates work, how code should be organized, and debugging.
 
 
 # Roadmap & Stretch Goals
@@ -147,3 +155,14 @@ Author: Gustavo Carrillo Castro (gustav5@pdx.edu)
 Course: CS523: Programming Rust
 
 This project is built as a course project exploring Rust's concurrency, app state management, and real-time data processing.
+
+
+## License
+
+Copyright [2026] [Gustavo Carrillo Castro]
+
+Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance with the License. You may obtain a copy of the License at
+
+http://www.apache.org/licenses/LICENSE-2.0
+
+*(For the complete terms and conditions of the license, please refer to the referenced web documents.)*
