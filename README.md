@@ -39,6 +39,8 @@ The project should build normally on a rust stable release.
 The terminal being used should support colors, and the device should have an active mic input of some kind.
 
 Comment: It builds fine on my windows laptop but I did not get a chance to test it on another os/device.
+Please let me know if it doesn't build or work when you're testing. I believe linux requires ALSA development 
+files: libasound2-dev on Debian and Ubuntu, alsa-lib-devel on Fedora which I did not account for.
 
 # Testing
 Testing was largely incremental at every feature step and manual, if you follow my commit history most of the commits involve gradually adding a feature 
